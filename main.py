@@ -1137,12 +1137,13 @@ async def run_webhook_server() -> None:
 async def run_dev_polling() -> None:
     """Dev-режим: получаем обновления Telegram напрямую через polling."""
     webhook_info = await bot.get_webhook_info()
-    if webhook_info.url:
+        if webhook_info.url:
         logging.info(
-            "Webhook уже установлен (%s); локальный polling отключён, "
-            "чтобы не мешать production-боту.",
+            "Обнаружен чужой вебхук (%s) — удаляю и включаю polling.",
             webhook_info.url,
         )
+        await bot.delete_webhook(drop_pending_updates=False)
+
         while True:
             await asyncio.sleep(3600)
 
