@@ -1161,4 +1161,4 @@ if __name__ == "__main__":
     else:
         # Dev — Telegram доставляет обновления напрямую через polling
         logging.info("Режим: DEV (polling)")
-        asyncio.run(run_dev_polling())
+        asyncio.run(run_dev_polling()) 
