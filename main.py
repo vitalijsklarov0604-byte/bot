@@ -713,51 +713,69 @@ def norm_to_seconds(value: Any) -> float:
     return float(text)
 
 
+
 def get_rank_result(
     user_time: float,
     ranks: dict[str, Any],
 ) -> tuple[str | None, str | None, float | None]:
 
+    # Порядок от высшего разряда к низшему.
     rank_order = ["МСМК", "МС", "КМС", "I", "II", "III"]
 
     rank_times = {
         rank: norm_to_seconds(norm_time)
         for rank, norm_time in ranks.items()
+        if rank in rank_order
     }
 
     best_rank = None
     next_rank = None
     time_to_next = None
 
+    # Определяем достигнутый разряд.
     for index, rank in enumerate(rank_order):
+
         if rank not in rank_times:
             continue
 
         if user_time <= rank_times[rank]:
+
             best_rank = rank
 
-            if index > 0:
-                for candidate in rank_order[:index]:
-                    if candidate in rank_times:
-                        next_rank = candidate
-                        time_to_next = max(
-                            0.0,
-                            user_time - rank_times[candidate],
-                        )
-                        break
+            # Ищем ближайший следующий разряд,
+            # а не самый высокий из всех доступных.
+            for candidate in reversed(rank_order[:index]):
+
+                if candidate in rank_times:
+                    next_rank = candidate
+
+                    time_to_next = max(
+                        0.0,
+                        user_time - rank_times[candidate],
+                    )
+
+                    break
+
             break
 
+    # Если разряд пока не выполнен,
+    # ближайшая цель — III разряд.
     if best_rank is None:
+
         for candidate in reversed(rank_order):
+
             if candidate in rank_times:
                 next_rank = candidate
+
                 time_to_next = max(
                     0.0,
                     user_time - rank_times[candidate],
                 )
+
                 break
 
     return best_rank, next_rank, time_to_next
+
 
 
 def choose_funny_phrase(
