@@ -1,3 +1,4 @@
+
 """
 NormPlavbot — Telegram-бот для расчёта плавательных разрядов.
 
@@ -10,12 +11,8 @@ NormPlavbot — Telegram-бот для расчёта плавательных �
     BOT_TOKEN          — токен Telegram-бота (обязательно)
     CHANNEL_ID         — канал для проверки подписки, по умолчанию @vodaisport
     NORMS_FILE         — путь к norms.json (необязательно)
-    WEBHOOK_BASE_URL   — полный адрес сайта, например https://example.com.
-                         Если не задан, бот запускается через polling.
-    WEBHOOK_PATH       — путь webhook, по умолчанию /telegram/webhook
-    WEBHOOK_SECRET     — секрет webhook (необязательно)
-    WEB_SERVER_HOST    — адрес веб-сервера, по умолчанию 0.0.0.0
-    PORT               — порт веб-сервера, по умолчанию 8080
+    Запуск всегда выполняется через polling. Перед запуском polling
+    установленный webhook удаляется без сброса ожидающих обновлений.
 
 Запуск:
     python bot.py
@@ -1293,13 +1290,27 @@ dp.shutdown.register(on_shutdown)
 
 
 # ---------------------------------------------------------------------------
-# ЗАПУСК: POLLING ИЛИ WEBHOOK
+# ЗАПУСК: POLLING С ПРЕДВАРИТЕЛЬНЫМ УДАЛЕНИЕМ WEBHOOK
 # ---------------------------------------------------------------------------
 
 async def run_polling():
     logger.info("Режим запуска: polling.")
-    # Удаляем старый webhook, иначе Telegram не даст получать updates через polling.
-    await bot.delete_webhook(drop_pending_updates=False)
+
+    # Telegram не позволяет одновременно получать обновления через webhook
+    # и polling. Проверяем наличие webhook и удаляем его, если он установлен.
+    webhook_info = await bot.get_webhook_info()
+    if webhook_info.url:
+        logger.warning(
+            "Обнаружен установленный webhook (%s). Удаляем перед запуском polling.",
+            webhook_info.url,
+        )
+        # False сохраняет ожидающие обновления и не удаляет очередь updates.
+        await bot.delete_webhook(drop_pending_updates=False)
+        logger.info("Webhook успешно удалён.")
+    else:
+        logger.info("Установленный webhook не обнаружен.")
+
+    logger.info("Запускаем polling...")
     await dp.start_polling(
         bot,
         allowed_updates=dp.resolve_used_update_types(),
@@ -1352,10 +1363,9 @@ async def run_webhook():
 
 
 async def main():
-    if WEBHOOK_BASE_URL:
-        await run_webhook()
-    else:
-        await run_polling()
+    logger.info("Запуск NormPlavbot...")
+    logger.info("Режим: polling (webhook перед запуском будет удалён при наличии).")
+    await run_polling()
 
 
 if __name__ == "__main__":
