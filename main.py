@@ -2,20 +2,23 @@
 """
 NormPlavbot — Telegram-бот для расчёта плавательных разрядов.
 
-Требования:
+Установка:
     pip install -U aiogram aiohttp
 
-Рядом с этим файлом должен находиться norms.json.
+Рядом с bot.py должны находиться:
+    norms.json
 
 Переменные окружения:
-    BOT_TOKEN          — токен Telegram-бота (обязательно)
-    CHANNEL_ID         — канал для проверки подписки, по умолчанию @vodaisport
-    NORMS_FILE         — путь к norms.json (необязательно)
-    Запуск всегда выполняется через polling. Перед запуском polling
-    установленный webhook удаляется без сброса ожидающих обновлений.
+    BOT_TOKEN  — токен Telegram-бота (обязательно)
+    CHANNEL_ID — канал для проверки подписки, по умолчанию @vodaisport
+    NORMS_FILE — путь к norms.json (необязательно)
 
 Запуск:
     python bot.py
+
+Статистика:
+    /stats — доступна только ADMIN_IDS.
+    Данные хранятся в normplavbot.db и не теряются после перезапуска.
 """
 
 import asyncio
@@ -25,18 +28,19 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import time
 import urllib.parse
+
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from aiohttp import web
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -51,20 +55,20 @@ BASE_DIR = Path(__file__).resolve().parent
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@vodaisport").strip()
 
-WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
-WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/telegram/webhook").strip()
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
-WEB_SERVER_HOST = os.getenv("WEB_SERVER_HOST", "0.0.0.0")
-PORT = int(os.getenv("PORT", "8080"))
+ADMIN_IDS = {1359760468}
+
+NORMS_FILE = os.getenv("NORMS_FILE", "norms.json")
+DATABASE_FILE = BASE_DIR / "normplavbot.db"
 
 CHANNEL_URL = f"https://t.me/{CHANNEL_ID.lstrip('@')}"
-MAX_SHARE_TEXT_LENGTH = 2000
+MAX_SHARE_TEXT_LENGTH = 256
 
 CACHE_TTL = 300
 USER_DATA_TTL = 600
 
 MAX_CALC_PER_MINUTE = 5
 MAX_CALC_PER_DAY = 20
+
 MINUTE_INTERVAL = 60
 DAY_INTERVAL = 86400
 
@@ -80,6 +84,7 @@ CHANNEL_MAX_URL = (
     "https://max.ru/join/"
     "QyycjO9whu5tjBVawCdfjoiW988UKPF7swudmSOPq-I"
 )
+
 BOT_PUBLIC_URL = "https://t.me/NormPlavbot"
 
 
@@ -91,11 +96,12 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
+
 logger = logging.getLogger(__name__)
 
 if not TOKEN:
     raise RuntimeError(
-        "Не задан BOT_TOKEN. Укажите токен бота в переменной окружения BOT_TOKEN."
+        "Не задан BOT_TOKEN. Укажите токен в переменной окружения BOT_TOKEN."
     )
 
 if not CHANNEL_ID:
@@ -106,24 +112,23 @@ if not CHANNEL_ID:
 # ЗАГРУЗКА НОРМАТИВОВ
 # ---------------------------------------------------------------------------
 
-norms_file_setting = os.getenv("NORMS_FILE", "norms.json")
-norms_path = Path(norms_file_setting)
+norms_path = Path(NORMS_FILE)
 
 if not norms_path.is_absolute():
     norms_path = BASE_DIR / norms_path
 
 if not norms_path.is_file():
     raise FileNotFoundError(
-        f"Не найден файл нормативов: {norms_path}. "
-        "Положите norms.json рядом с bot.py или задайте NORMS_FILE."
+        f"Не найден файл нормативов: {norms_path}"
     )
 
 try:
     with norms_path.open("r", encoding="utf-8") as file:
         norms: dict[str, Any] = json.load(file)
+
 except json.JSONDecodeError as exc:
     raise RuntimeError(
-        f"Файл {norms_path} содержит некорректный JSON: {exc}"
+        f"Некорректный JSON в файле нормативов: {exc}"
     ) from exc
 
 if not isinstance(norms, dict) or not norms:
@@ -131,17 +136,372 @@ if not isinstance(norms, dict) or not norms:
 
 
 # ---------------------------------------------------------------------------
-# ДАННЫЕ В ПАМЯТИ
+# БАЗА ДАННЫХ SQLITE
+# ---------------------------------------------------------------------------
+
+def get_db_connection():
+    """Создаёт соединение с базой данных."""
+    connection = sqlite3.connect(DATABASE_FILE)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def current_datetime():
+    """Текущее время UTC."""
+    return datetime.now(timezone.utc)
+
+
+def current_timestamp():
+    return current_datetime().isoformat(timespec="seconds")
+
+
+def init_database():
+    """Создаёт таблицы при первом запуске."""
+
+    with get_db_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS user_activity (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                activity_date TEXT NOT NULL,
+                UNIQUE(user_id, activity_date)
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS calculations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                gender TEXT NOT NULL,
+                style TEXT NOT NULL,
+                distance TEXT NOT NULL,
+                result_time REAL NOT NULL,
+                rank TEXT
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS calculation_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                started_at TEXT NOT NULL,
+                completed_at TEXT
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_calculations_user
+            ON calculations(user_id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_calculations_date
+            ON calculations(created_at)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_activity_user
+            ON user_activity(user_id)
+        """)
+
+    logger.info("База статистики готова: %s", DATABASE_FILE)
+
+
+def record_user_activity(user_id: int):
+    """Записывает пользователя и день его активности."""
+
+    now = current_timestamp()
+    today = current_datetime().date().isoformat()
+
+    with get_db_connection() as connection:
+        connection.execute("""
+            INSERT INTO users (user_id, first_seen, last_seen)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET last_seen = excluded.last_seen
+        """, (user_id, now, now))
+
+        connection.execute("""
+            INSERT OR IGNORE INTO user_activity
+            (user_id, activity_date)
+            VALUES (?, ?)
+        """, (user_id, today))
+
+
+def start_calculation_session(user_id: int) -> int:
+    """Создаёт запись о начале расчёта."""
+
+    with get_db_connection() as connection:
+        cursor = connection.execute("""
+            INSERT INTO calculation_sessions
+            (user_id, started_at, completed_at)
+            VALUES (?, ?, NULL)
+        """, (user_id, current_timestamp()))
+
+        return cursor.lastrowid
+
+
+def complete_calculation_session(session_id: int | None):
+    """Отмечает сессию как завершённую."""
+
+    if session_id is None:
+        return
+
+    with get_db_connection() as connection:
+        connection.execute("""
+            UPDATE calculation_sessions
+            SET completed_at = ?
+            WHERE id = ? AND completed_at IS NULL
+        """, (current_timestamp(), session_id))
+
+
+def save_calculation(
+    user_id: int,
+    pool: str,
+    gender: str,
+    style: str,
+    distance: str,
+    result_time: float,
+    rank: str | None,
+):
+    """Сохраняет успешно выполненный расчёт."""
+
+    now = current_timestamp()
+
+    with get_db_connection() as connection:
+        connection.execute("""
+            INSERT INTO calculations (
+                user_id,
+                created_at,
+                pool,
+                gender,
+                style,
+                distance,
+                result_time,
+                rank
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            user_id,
+            now,
+            pool,
+            gender,
+            style,
+            distance,
+            result_time,
+            rank,
+        ))
+
+        today = current_datetime().date().isoformat()
+
+        connection.execute("""
+            INSERT OR IGNORE INTO user_activity
+            (user_id, activity_date)
+            VALUES (?, ?)
+        """, (user_id, today))
+
+        connection.execute("""
+            UPDATE users
+            SET last_seen = ?
+            WHERE user_id = ?
+        """, (now, user_id))
+
+
+def get_admin_statistics() -> dict[str, Any]:
+    """Собирает статистику для административной панели."""
+
+    now = current_datetime()
+    week_ago = (now - timedelta(days=7)).isoformat(timespec="seconds")
+    today = now.date().isoformat()
+    abandoned_before = (
+        now - timedelta(hours=1)
+    ).isoformat(timespec="seconds")
+
+    with get_db_connection() as connection:
+
+        total_users = connection.execute("""
+            SELECT COUNT(*) FROM users
+        """).fetchone()[0]
+
+        new_users_week = connection.execute("""
+            SELECT COUNT(*) FROM users
+            WHERE first_seen >= ?
+        """, (week_ago,)).fetchone()[0]
+
+        total_calculations = connection.execute("""
+            SELECT COUNT(*) FROM calculations
+        """).fetchone()[0]
+
+        calculations_week = connection.execute("""
+            SELECT COUNT(*) FROM calculations
+            WHERE created_at >= ?
+        """, (week_ago,)).fetchone()[0]
+
+        active_users_week = connection.execute("""
+            SELECT COUNT(DISTINCT user_id)
+            FROM user_activity
+            WHERE activity_date >= ?
+        """, ((now - timedelta(days=7)).date().isoformat(),)).fetchone()[0]
+
+        returning_users = connection.execute("""
+            SELECT COUNT(*)
+            FROM (
+                SELECT user_id
+                FROM user_activity
+                GROUP BY user_id
+                HAVING COUNT(DISTINCT activity_date) >= 2
+            )
+        """).fetchone()[0]
+
+        popular_distances = connection.execute("""
+            SELECT distance, COUNT(*) AS total
+            FROM calculations
+            GROUP BY distance
+            ORDER BY total DESC
+            LIMIT 5
+        """).fetchall()
+
+        popular_styles = connection.execute("""
+            SELECT style, COUNT(*) AS total
+            FROM calculations
+            GROUP BY style
+            ORDER BY total DESC
+            LIMIT 5
+        """).fetchall()
+
+        popular_pools = connection.execute("""
+            SELECT pool, COUNT(*) AS total
+            FROM calculations
+            GROUP BY pool
+            ORDER BY total DESC
+        """).fetchall()
+
+        unfinished_sessions = connection.execute("""
+            SELECT COUNT(*)
+            FROM calculation_sessions
+            WHERE completed_at IS NULL
+            AND started_at < ?
+        """, (abandoned_before,)).fetchone()[0]
+
+        completed_sessions = connection.execute("""
+            SELECT COUNT(*)
+            FROM calculation_sessions
+            WHERE completed_at IS NOT NULL
+        """).fetchone()[0]
+
+    returning_percent = (
+        returning_users / total_users * 100
+        if total_users else 0
+    )
+
+    average_calculations = (
+        total_calculations / total_users
+        if total_users else 0
+    )
+
+    return {
+        "total_users": total_users,
+        "new_users_week": new_users_week,
+        "total_calculations": total_calculations,
+        "calculations_week": calculations_week,
+        "active_users_week": active_users_week,
+        "returning_users": returning_users,
+        "returning_percent": returning_percent,
+        "average_calculations": average_calculations,
+        "popular_distances": popular_distances,
+        "popular_styles": popular_styles,
+        "popular_pools": popular_pools,
+        "unfinished_sessions": unfinished_sessions,
+        "completed_sessions": completed_sessions,
+        "today": today,
+    }
+
+
+def format_admin_statistics(stats: dict[str, Any]) -> str:
+    """Формирует текст административного отчёта."""
+
+    lines = [
+        "📊 <b>СТАТИСТИКА NORMPLAVBOT</b>",
+        "",
+        "👥 <b>Пользователи</b>",
+        f"Всего пользователей: <b>{stats['total_users']}</b>",
+        f"Новых за 7 дней: <b>{stats['new_users_week']}</b>",
+        f"Активных за 7 дней: <b>{stats['active_users_week']}</b>",
+        f"Вернулись в другие дни: <b>{stats['returning_users']}</b>",
+        f"Возвращаемость: <b>{stats['returning_percent']:.1f}%</b>",
+        "",
+        "🏊 <b>Расчёты</b>",
+        f"Всего расчётов: <b>{stats['total_calculations']}</b>",
+        f"Расчётов за 7 дней: <b>{stats['calculations_week']}</b>",
+        f"В среднем на пользователя: <b>{stats['average_calculations']:.2f}</b>",
+        "",
+        "📏 <b>Популярные дистанции</b>",
+    ]
+
+    if stats["popular_distances"]:
+        for item in stats["popular_distances"]:
+            lines.append(
+                f"• {html.escape(str(item['distance']))}: "
+                f"<b>{item['total']}</b>"
+            )
+    else:
+        lines.append("Пока нет данных.")
+
+    lines.extend(["", "🦋 <b>Популярные стили</b>"])
+
+    if stats["popular_styles"]:
+        for item in stats["popular_styles"]:
+            lines.append(
+                f"• {html.escape(str(item['style']))}: "
+                f"<b>{item['total']}</b>"
+            )
+    else:
+        lines.append("Пока нет данных.")
+
+    lines.extend(["", "🏊 <b>Бассейны</b>"])
+
+    if stats["popular_pools"]:
+        for item in stats["popular_pools"]:
+            lines.append(
+                f"• {html.escape(str(item['pool']))}: "
+                f"<b>{item['total']}</b>"
+            )
+    else:
+        lines.append("Пока нет данных.")
+
+    lines.extend([
+        "",
+        "⚙️ <b>Сессии</b>",
+        f"Завершённых: <b>{stats['completed_sessions']}</b>",
+        f"Незавершённых более часа: <b>{stats['unfinished_sessions']}</b>",
+        "",
+        f"<i>Дата отчёта: {stats['today']}</i>",
+    ])
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# БОТ И ДАННЫЕ В ПАМЯТИ
 # ---------------------------------------------------------------------------
 
 bot = Bot(
     token=TOKEN,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML),
 )
+
 dp = Dispatcher(storage=MemoryStorage())
 
-# ВНИМАНИЕ: эти хранилища находятся в оперативной памяти.
-# После перезапуска процесса они очищаются.
 user_data: dict[int, dict[str, Any]] = {}
 subscription_cache: dict[int, tuple[float, bool]] = {}
 user_calc_requests: defaultdict[int, deque[float]] = defaultdict(deque)
@@ -189,7 +549,6 @@ FUNNY_PHRASES = {
 # ---------------------------------------------------------------------------
 
 def wizard_screen(step: int, title: str, *details: str) -> str:
-    """Единый экран пошагового расчёта."""
     progress = "●" * step + "○" * (5 - step)
     body = "\n".join(html.escape(str(item)) for item in details)
 
@@ -215,6 +574,7 @@ def time_entry_screen(data: dict[str, Any], error: str | None = None) -> str:
         "Введите время в формате мин:сек.сот или секунд.\n"
         "Например: 1:45.32 или 50.23."
     )
+
     return wizard_screen(5, "Ваше время", *details)
 
 
@@ -294,13 +654,6 @@ def make_distance_keyboard(distances: list[str]) -> InlineKeyboardMarkup:
 
 
 def parse_user_time(value: str) -> float:
-    """
-    Поддерживаем форматы:
-        1:45.32
-        1:45
-        50.23
-        50
-    """
     value = value.strip().replace(",", ".")
 
     if not value or len(value) > 10:
@@ -325,6 +678,7 @@ def parse_user_time(value: str) -> float:
             raise ValueError("Секунды должны быть меньше 60.")
 
         result = minutes * 60 + seconds
+
     else:
         if not re.fullmatch(r"\d{1,4}(?:\.\d{1,2})?", value):
             raise ValueError("Используйте формат секунд, например 50.23.")
@@ -341,17 +695,19 @@ def parse_user_time(value: str) -> float:
 
 
 def norm_to_seconds(value: Any) -> float:
-    """Преобразует норматив из JSON в секунды."""
     text = str(value).strip().replace(",", ".")
 
     if ":" in text:
         parts = text.split(":")
         if len(parts) != 2:
             raise ValueError(f"Некорректный норматив: {value}")
+
         minutes = float(parts[0])
         seconds = float(parts[1])
+
         if seconds >= 60:
             raise ValueError(f"Некорректный норматив: {value}")
+
         return minutes * 60 + seconds
 
     return float(text)
@@ -361,17 +717,13 @@ def get_rank_result(
     user_time: float,
     ranks: dict[str, Any],
 ) -> tuple[str | None, str | None, float | None]:
-    """
-    Возвращает:
-        достигнутый разряд,
-        следующий разряд,
-        сколько секунд нужно улучшить.
-    """
+
     rank_order = ["МСМК", "МС", "КМС", "I", "II", "III"]
 
-    rank_times: dict[str, float] = {}
-    for rank, norm_time in ranks.items():
-        rank_times[rank] = norm_to_seconds(norm_time)
+    rank_times = {
+        rank: norm_to_seconds(norm_time)
+        for rank, norm_time in ranks.items()
+    }
 
     best_rank = None
     next_rank = None
@@ -412,6 +764,7 @@ def choose_funny_phrase(
     best_rank: str | None,
     time_to_next: float | None,
 ) -> str:
+
     if best_rank in ("МСМК", "МС", "КМС"):
         category = "high_rank"
     elif best_rank in ("I", "II", "III"):
@@ -429,7 +782,7 @@ def make_result_keyboard(share_text: str) -> InlineKeyboardMarkup:
     encoded_title = urllib.parse.quote("Мой результат в бассейне", safe="")
 
     vk_url = (
-        f"https://vk.com/share.php?"
+        "https://vk.com/share.php?"
         f"url={urllib.parse.quote(BOT_PUBLIC_URL, safe='')}"
         f"&title={encoded_title}"
         f"&comment={encoded_text}"
@@ -442,11 +795,10 @@ def make_result_keyboard(share_text: str) -> InlineKeyboardMarkup:
         f"&description={encoded_text}"
     )
 
-    whatsapp_url = (
-        f"https://api.whatsapp.com/send?text={encoded_text}"
-    )
+    whatsapp_url = f"https://api.whatsapp.com/send?text={encoded_text}"
 
     builder = InlineKeyboardBuilder()
+
     builder.row(
         InlineKeyboardButton(text="🔄 Ещё раз", callback_data="start_over"),
         InlineKeyboardButton(
@@ -454,13 +806,16 @@ def make_result_keyboard(share_text: str) -> InlineKeyboardMarkup:
             switch_inline_query=share_text[:MAX_SHARE_TEXT_LENGTH],
         ),
     )
+
     builder.row(
         InlineKeyboardButton(text="📘 ВК", url=vk_url),
         InlineKeyboardButton(text="🟧 OK", url=ok_url),
     )
+
     builder.row(
         InlineKeyboardButton(text="💬 WhatsApp", url=whatsapp_url),
     )
+
     return builder.as_markup()
 
 
@@ -468,7 +823,7 @@ async def show_time_input_error(
     message: Message,
     user_id: int,
     error: str,
-) -> None:
+):
     data = user_data.get(user_id)
 
     if data is None:
@@ -491,15 +846,11 @@ async def show_time_input_error(
         except Exception as exc:
             logger.warning("Не удалось обновить экран ввода: %s", exc)
 
-    screen = await message.answer(
-        screen_text,
-        parse_mode=ParseMode.HTML,
-    )
+    screen = await message.answer(screen_text, parse_mode=ParseMode.HTML)
     data["screen_message_id"] = screen.message_id
 
 
 async def check_subscription(user_id: int) -> bool:
-    """Проверка подписки с кэшированием на пять минут."""
     now = time.monotonic()
     cached = subscription_cache.get(user_id)
 
@@ -508,14 +859,13 @@ async def check_subscription(user_id: int) -> bool:
 
     try:
         member = await bot.get_chat_member(CHANNEL_ID, user_id)
+
         subscribed = member.status in {
             "member",
             "administrator",
             "creator",
         }
 
-        # Ограниченный пользователь считается подписанным,
-        # если Telegram сообщает, что он состоит в канале.
         if member.status == "restricted":
             subscribed = bool(getattr(member, "is_member", False))
 
@@ -528,11 +878,10 @@ async def check_subscription(user_id: int) -> bool:
             user_id,
             CHANNEL_ID,
         )
-        # Ошибку API не кэшируем: следующая попытка сможет повториться.
         return False
 
 
-def clear_old_calculations(user_id: int, now: float) -> None:
+def clear_old_calculations(user_id: int, now: float):
     requests = user_calc_requests[user_id]
 
     while requests and now - requests[0] >= DAY_INTERVAL:
@@ -544,21 +893,35 @@ def clear_old_calculations(user_id: int, now: float) -> None:
 # ---------------------------------------------------------------------------
 
 class SubscriptionCheckMiddleware(BaseMiddleware):
+
     async def __call__(self, handler, event, data):
+
         user_id = None
 
         if isinstance(event, types.Message) and event.from_user:
             user_id = event.from_user.id
 
+            # Администратор может открыть статистику,
+            # даже если не подписан на канал.
+            if (
+                user_id in ADMIN_IDS
+                and event.text
+                and event.text.split()[0].startswith("/stats")
+            ):
+                return await handler(event, data)
+
         elif isinstance(event, types.CallbackQuery) and event.from_user:
+
             if event.data == "check_sub":
                 return await handler(event, data)
+
             user_id = event.from_user.id
 
         if user_id is None:
             return await handler(event, data)
 
         if not await check_subscription(user_id):
+
             keyboard = make_subscription_keyboard()
 
             if isinstance(event, types.Message):
@@ -570,16 +933,19 @@ class SubscriptionCheckMiddleware(BaseMiddleware):
                 )
 
             elif isinstance(event, types.CallbackQuery):
+
                 await event.answer(
                     "❌ Подписка не найдена.",
                     show_alert=True,
                 )
-                if isinstance(event.message, types.Message):
+
+                if isinstance(event.message, Message):
                     await event.message.answer(
                         "Чтобы пользоваться ботом, подпишитесь на канал "
                         "«Плавание 24/7», затем нажмите «Проверить подписку».",
                         reply_markup=keyboard,
                     )
+
             return
 
         return await handler(event, data)
@@ -590,13 +956,16 @@ class SubscriptionCheckMiddleware(BaseMiddleware):
 # ---------------------------------------------------------------------------
 
 class CalculationRateLimitMiddleware(BaseMiddleware):
+
     async def __call__(self, handler, event, data):
+
         if (
             isinstance(event, types.Message)
             and event.from_user
             and user_data.get(event.from_user.id, {}).get("state")
             == "waiting_for_time"
         ):
+
             user_id = event.from_user.id
             now = time.monotonic()
 
@@ -610,8 +979,7 @@ class CalculationRateLimitMiddleware(BaseMiddleware):
 
             if minute_count >= MAX_CALC_PER_MINUTE:
                 await event.answer(
-                    "⏳ Слишком много попыток расчёта. "
-                    "Подождите минуту."
+                    "⏳ Слишком много попыток расчёта. Подождите минуту."
                 )
                 return
 
@@ -637,7 +1005,8 @@ dp.message.middleware(CalculationRateLimitMiddleware())
 # ---------------------------------------------------------------------------
 
 @dp.errors()
-async def log_update_error(event: types.ErrorEvent) -> None:
+async def log_update_error(event: types.ErrorEvent):
+
     error = event.exception
 
     logger.error(
@@ -660,15 +1029,53 @@ async def log_update_error(event: types.ErrorEvent) -> None:
 
 
 # ---------------------------------------------------------------------------
+# АДМИНИСТРАТИВНАЯ СТАТИСТИКА
+# ---------------------------------------------------------------------------
+
+@dp.message(Command("stats"))
+async def admin_stats(message: Message):
+
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        await message.answer("⛔ У вас нет доступа к этой команде.")
+        return
+
+    try:
+        stats = get_admin_statistics()
+        report = format_admin_statistics(stats)
+
+        await message.answer(report)
+
+        logger.info(
+            "Администратор %s запросил статистику",
+            message.from_user.id,
+        )
+
+    except Exception:
+        logger.exception("Ошибка формирования статистики")
+
+        await message.answer(
+            "❌ Не удалось получить статистику. "
+            "Подробности записаны в журнал."
+        )
+
+
+# ---------------------------------------------------------------------------
 # /START
 # ---------------------------------------------------------------------------
 
 @dp.message(Command("start"))
 async def start(message: Message):
+
     if message.from_user is None:
         return
 
     user_id = message.from_user.id
+
+    try:
+        record_user_activity(user_id)
+    except Exception:
+        logger.exception("Не удалось записать пользователя в базу")
+
     user_data[user_id] = {
         "timestamp": time.monotonic(),
         "messages_to_delete": [],
@@ -684,6 +1091,7 @@ async def start(message: Message):
     )
 
     user_data[user_id]["screen_message_id"] = screen.message_id
+
     logger.info("Пользователь %s запустил бота", user_id)
 
 
@@ -693,19 +1101,28 @@ async def start(message: Message):
 
 @dp.callback_query(F.data == "check_sub")
 async def check_sub(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
-        await callback.answer("Не удалось определить пользователя или сообщение.", show_alert=True)
+        await callback.answer(
+            "Не удалось определить пользователя или сообщение.",
+            show_alert=True,
+        )
         return
 
     user_id = callback.from_user.id
 
-    # Принудительно обновляем кэш при нажатии кнопки проверки.
     subscription_cache.pop(user_id, None)
     subscribed = await check_subscription(user_id)
 
     await callback.answer()
 
     if subscribed:
+
+        try:
+            record_user_activity(user_id)
+        except Exception:
+            logger.exception("Не удалось записать активность пользователя")
+
         user_data[user_id] = {
             "timestamp": time.monotonic(),
             "screen_message_id": callback.message.message_id,
@@ -721,6 +1138,7 @@ async def check_sub(callback: types.CallbackQuery):
             ),
             reply_markup=make_pool_keyboard(),
         )
+
     else:
         await callback.message.edit_text(
             "<b>❌ Подписка пока не найдена</b>\n\n"
@@ -735,6 +1153,7 @@ async def check_sub(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("pool_"))
 async def select_pool(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
         await callback.answer("Сообщение недоступно.", show_alert=True)
         return
@@ -745,6 +1164,7 @@ async def select_pool(callback: types.CallbackQuery):
     pool = callback.data.split("_", 1)[1]
 
     user_data.setdefault(user_id, {})
+
     user_data[user_id].update({
         "pool": pool,
         "timestamp": time.monotonic(),
@@ -766,6 +1186,7 @@ async def select_pool(callback: types.CallbackQuery):
 # ---------------------------------------------------------------------------
 
 async def show_main_menu(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
         await callback.answer("Сообщение недоступно.", show_alert=True)
         return
@@ -773,6 +1194,7 @@ async def show_main_menu(callback: types.CallbackQuery):
     await callback.answer()
 
     user_id = callback.from_user.id
+
     user_data[user_id] = {
         "timestamp": time.monotonic(),
         "screen_message_id": callback.message.message_id,
@@ -797,11 +1219,13 @@ async def back_to_start(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "back_to_pool")
 async def back_to_pool(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
         await callback.answer("Сообщение недоступно.", show_alert=True)
         return
 
     await callback.answer()
+
     user_id = callback.from_user.id
     data = user_data.setdefault(user_id, {})
 
@@ -809,6 +1233,7 @@ async def back_to_pool(callback: types.CallbackQuery):
     data.pop("style", None)
     data.pop("distance", None)
     data.pop("state", None)
+
     data["timestamp"] = time.monotonic()
 
     await callback.message.edit_text(
@@ -819,20 +1244,24 @@ async def back_to_pool(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "back_to_gender")
 async def back_to_gender(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
         await callback.answer("Сообщение недоступно.", show_alert=True)
         return
 
     await callback.answer()
+
     user_id = callback.from_user.id
     data = user_data.setdefault(user_id, {})
 
     data.pop("style", None)
     data.pop("distance", None)
     data.pop("state", None)
+
     data["timestamp"] = time.monotonic()
 
     pool = data.get("pool", "")
+
     if not pool:
         await show_main_menu(callback)
         return
@@ -854,6 +1283,7 @@ async def back_to_gender(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("gender_"))
 async def select_gender(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
         await callback.answer("Сообщение недоступно.", show_alert=True)
         return
@@ -862,13 +1292,17 @@ async def select_gender(callback: types.CallbackQuery):
 
     user_id = callback.from_user.id
     gender = callback.data.split("_", 1)[1]
+
     data = user_data.get(user_id)
 
     if not data or not data.get("pool"):
-        await callback.message.answer("❌ Сессия завершилась. Отправьте /start.")
+        await callback.message.answer(
+            "❌ Сессия завершилась. Отправьте /start."
+        )
         return
 
     pool = data["pool"]
+
     styles = list(norms.get(pool, {}).get(gender, {}).keys())
 
     if not styles:
@@ -901,6 +1335,7 @@ async def select_gender(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("style_"))
 async def select_style(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
         await callback.answer("Сообщение недоступно.", show_alert=True)
         return
@@ -909,14 +1344,18 @@ async def select_style(callback: types.CallbackQuery):
 
     user_id = callback.from_user.id
     style = callback.data.split("_", 1)[1]
+
     data = user_data.get(user_id)
 
     if not data or not data.get("pool") or not data.get("gender"):
-        await callback.message.answer("❌ Сессия завершилась. Отправьте /start.")
+        await callback.message.answer(
+            "❌ Сессия завершилась. Отправьте /start."
+        )
         return
 
     pool = data["pool"]
     gender = data["gender"]
+
     distances = list(
         norms.get(pool, {}).get(gender, {}).get(style, {}).keys()
     )
@@ -952,6 +1391,7 @@ async def select_style(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("distance_"))
 async def select_distance(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
         await callback.answer("Сообщение недоступно.", show_alert=True)
         return
@@ -960,13 +1400,22 @@ async def select_distance(callback: types.CallbackQuery):
 
     user_id = callback.from_user.id
     distance = callback.data.split("_", 1)[1]
+
     data = user_data.get(user_id)
 
     if not data or not all(
         data.get(key) for key in ("pool", "gender", "style")
     ):
-        await callback.message.answer("❌ Сессия завершилась. Отправьте /start.")
+        await callback.message.answer(
+            "❌ Сессия завершилась. Отправьте /start."
+        )
         return
+
+    try:
+        session_id = start_calculation_session(user_id)
+    except Exception:
+        logger.exception("Не удалось создать сессию расчёта")
+        session_id = None
 
     data.update({
         "distance": distance,
@@ -974,6 +1423,7 @@ async def select_distance(callback: types.CallbackQuery):
         "timestamp": time.monotonic(),
         "screen_message_id": callback.message.message_id,
         "messages_to_delete": [],
+        "session_id": session_id,
     })
 
     await callback.message.edit_text(time_entry_screen(data))
@@ -991,6 +1441,7 @@ async def select_distance(callback: types.CallbackQuery):
     )
 )
 async def handle_time_input(message: Message):
+
     if message.from_user is None:
         return
 
@@ -1052,6 +1503,7 @@ async def handle_time_input(message: Message):
         )
 
         if best_rank:
+
             rank_ordinals = {
                 "I": " (первый)",
                 "II": " (второй)",
@@ -1066,21 +1518,27 @@ async def handle_time_input(message: Message):
                 f"{divider}\n"
             )
 
-            if next_rank and time_to_next is not None and time_to_next > 0:
+            if (
+                next_rank
+                and time_to_next is not None
+                and time_to_next > 0
+            ):
                 result += (
                     "\n🎯 <b>СЛЕДУЮЩАЯ ЦЕЛЬ</b>\n"
                     f"До разряда <b>{html.escape(next_rank)}</b> "
-                    f"нужно улучшить время на "
+                    "нужно улучшить время на "
                     f"<b>{time_to_next:.2f} сек.</b>\n"
                 )
+
         else:
+
             result += "\n😔 <b>Пока без разряда</b>\n"
 
             if next_rank is not None and time_to_next is not None:
                 result += (
                     "\n🎯 <b>БЛИЖАЙШАЯ ЦЕЛЬ</b>\n"
                     f"До разряда <b>{html.escape(next_rank)}</b> "
-                    f"нужно улучшить время на "
+                    "нужно улучшить время на "
                     f"<b>{time_to_next:.2f} сек.</b>\n"
                 )
 
@@ -1128,9 +1586,31 @@ async def handle_time_input(message: Message):
                 disable_web_page_preview=True,
             )
 
+        # Сохраняем успешный расчёт в SQLite.
+        # Ошибка записи статистики не должна мешать выдаче результата.
+        try:
+            save_calculation(
+                user_id=user_id,
+                pool=pool,
+                gender=gender,
+                style=style,
+                distance=distance,
+                result_time=user_time,
+                rank=best_rank,
+            )
+
+            complete_calculation_session(data.get("session_id"))
+
+        except Exception:
+            logger.exception(
+                "Не удалось сохранить статистику расчёта пользователя %s",
+                user_id,
+            )
+
         data.setdefault("messages_to_delete", []).append(
             result_message.message_id
         )
+
         data["timestamp"] = time.monotonic()
         data.pop("state", None)
 
@@ -1151,6 +1631,7 @@ async def handle_time_input(message: Message):
 
     except Exception:
         logger.exception("Ошибка расчёта для пользователя %s", user_id)
+
         await message.answer(
             "❌ Не удалось выполнить расчёт. "
             "Проверьте norms.json или попробуйте ещё раз."
@@ -1163,6 +1644,7 @@ async def handle_time_input(message: Message):
 
 @dp.callback_query(F.data == "start_over")
 async def start_over(callback: types.CallbackQuery):
+
     if not callback.from_user or not isinstance(callback.message, Message):
         await callback.answer("Сообщение недоступно.", show_alert=True)
         return
@@ -1174,16 +1656,23 @@ async def start_over(callback: types.CallbackQuery):
     screen_message_id = callback.message.message_id
 
     old_data = user_data.get(user_id, {})
+
     for message_id in old_data.get("messages_to_delete", []):
+
         if message_id == screen_message_id:
             continue
+
         try:
             await bot.delete_message(
                 chat_id=chat_id,
                 message_id=message_id,
             )
         except Exception as exc:
-            logger.debug("Не удалось удалить сообщение %s: %s", message_id, exc)
+            logger.debug(
+                "Не удалось удалить сообщение %s: %s",
+                message_id,
+                exc,
+            )
 
     user_data[user_id] = {
         "timestamp": time.monotonic(),
@@ -1198,7 +1687,7 @@ async def start_over(callback: types.CallbackQuery):
 
 
 # ---------------------------------------------------------------------------
-# НЕОЖИДАННЫЕ ТЕКСТОВЫЕ СООБЩЕНИЯ
+# НЕОЖИДАННЫЕ СООБЩЕНИЯ
 # ---------------------------------------------------------------------------
 
 @dp.message(F.text)
@@ -1217,10 +1706,11 @@ async def handle_unexpected_message(message: Message):
 
 
 # ---------------------------------------------------------------------------
-# ФОНОВАЯ ОЧИСТКА КЭША И ДАННЫХ
+# ФОНОВАЯ ОЧИСТКА
 # ---------------------------------------------------------------------------
 
 async def cleanup_subscription_cache():
+
     while True:
         await asyncio.sleep(60)
         now = time.monotonic()
@@ -1236,6 +1726,7 @@ async def cleanup_subscription_cache():
 
 
 async def cleanup_user_data():
+
     while True:
         await asyncio.sleep(60)
         now = time.monotonic()
@@ -1251,12 +1742,14 @@ async def cleanup_user_data():
 
 
 async def cleanup_rate_limits():
+
     while True:
         await asyncio.sleep(300)
         now = time.monotonic()
 
         for user_id in list(user_calc_requests.keys()):
             clear_old_calculations(user_id, now)
+
             if not user_calc_requests[user_id]:
                 user_calc_requests.pop(user_id, None)
 
@@ -1265,7 +1758,12 @@ background_tasks: list[asyncio.Task] = []
 
 
 async def on_startup():
+
     logger.info("NormPlavbot запускается.")
+
+    # Создаём базу до начала обработки сообщений.
+    init_database()
+
     background_tasks.extend([
         asyncio.create_task(cleanup_subscription_cache()),
         asyncio.create_task(cleanup_user_data()),
@@ -1274,15 +1772,17 @@ async def on_startup():
 
 
 async def on_shutdown():
+
     logger.info("Остановка фоновых задач.")
 
     for task in background_tasks:
         task.cancel()
 
     if background_tasks:
-        await asyncio.gather(*background_tasks, return_exceptions=True)
-
-    await bot.session.close()
+        await asyncio.gather(
+            *background_tasks,
+            return_exceptions=True,
+        )
 
 
 dp.startup.register(on_startup)
@@ -1290,86 +1790,52 @@ dp.shutdown.register(on_shutdown)
 
 
 # ---------------------------------------------------------------------------
-# ЗАПУСК: POLLING С ПРЕДВАРИТЕЛЬНЫМ УДАЛЕНИЕМ WEBHOOK
+# ЗАПУСК POLLING С УДАЛЕНИЕМ WEBHOOK
 # ---------------------------------------------------------------------------
 
 async def run_polling():
+
     logger.info("Режим запуска: polling.")
 
-    # Telegram не позволяет одновременно получать обновления через webhook
-    # и polling. Проверяем наличие webhook и удаляем его, если он установлен.
     webhook_info = await bot.get_webhook_info()
+
     if webhook_info.url:
+
         logger.warning(
-            "Обнаружен установленный webhook (%s). Удаляем перед запуском polling.",
+            "Обнаружен установленный webhook (%s). "
+            "Удаляем перед запуском polling.",
             webhook_info.url,
         )
-        # False сохраняет ожидающие обновления и не удаляет очередь updates.
+
         await bot.delete_webhook(drop_pending_updates=False)
+
         logger.info("Webhook успешно удалён.")
+
     else:
         logger.info("Установленный webhook не обнаружен.")
 
     logger.info("Запускаем polling...")
+
     await dp.start_polling(
         bot,
         allowed_updates=dp.resolve_used_update_types(),
     )
 
 
-async def run_webhook():
-    webhook_url = f"{WEBHOOK_BASE_URL}{WEBHOOK_PATH}"
-
-    logger.info("Режим запуска: webhook.")
-    logger.info("Webhook URL: %s", webhook_url)
-
-    await bot.set_webhook(
-        url=webhook_url,
-        secret_token=WEBHOOK_SECRET or None,
-        allowed_updates=dp.resolve_used_update_types(),
-    )
-
-    app = web.Application()
-
-    SimpleRequestHandler(
-        dispatcher=dp,
-        bot=bot,
-        secret_token=WEBHOOK_SECRET or None,
-    ).register(app, path=WEBHOOK_PATH)
-
-    setup_application(app, dp, bot=bot)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-
-    site = web.TCPSite(
-        runner,
-        host=WEB_SERVER_HOST,
-        port=PORT,
-    )
-    await site.start()
-
-    logger.info(
-        "Webhook-сервер запущен: %s:%s%s",
-        WEB_SERVER_HOST,
-        PORT,
-        WEBHOOK_PATH,
-    )
-
-    try:
-        await asyncio.Event().wait()
-    finally:
-        await runner.cleanup()
-
-
 async def main():
+
     logger.info("Запуск NormPlavbot...")
-    logger.info("Режим: polling (webhook перед запуском будет удалён при наличии).")
+    logger.info(
+        "Режим: polling (webhook перед запуском будет удалён при наличии)."
+    )
+
     await run_polling()
 
 
 if __name__ == "__main__":
+
     try:
         asyncio.run(main())
+
     except KeyboardInterrupt:
         logger.info("Бот остановлен вручную.")
