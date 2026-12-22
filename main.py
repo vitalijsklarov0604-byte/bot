@@ -102,6 +102,7 @@ logging.basicConfig(
 # --- Нормативы (загрузка из файла) ---
 with open('norms.json', 'r', encoding='utf-8') as f:
     norms: dict = json.load(f)
+
 # --- Юмористические фразы ---
 funny_phrases: dict = {
     "no_rank": [
@@ -148,7 +149,7 @@ funny_phrases: dict = {
         "Ты уже дышишь водой. Она — боится тебя. 🌬️😎",
         "Еще немного  — и вы плавате как рыба, а не как картошка! 🐟",
         "Каждая тренировка приближает к победе! Даже если это всего лишь секунда! 🏅",
-        "Не переживайте! Даже великие пловцы начинали с маленьких шагов! 🏊‍♀️",
+        "Не переживайте! Даже великие пловцы начинали с маленькими шагами! 🏊‍♀️",
         "Разница в несколько секунд? Это то, что нужно для завоевания мира! 🎯",
         "До результата совсем чуть-чуть! 🏁",
     ]
@@ -302,7 +303,6 @@ async def check_subscription(user_id: int) -> bool:
     if user_id in subscription_cache:
         cached_time, result = subscription_cache[user_id]
         if time.time() - cached_time < CACHE_TTL:
-            # logging.info(f"Кэш подписки для пользователя {user_id} использован.") # Опционально для отладки
             return result
 
     # Если кэша нет или он устарел, делаем запрос к API
@@ -311,7 +311,6 @@ async def check_subscription(user_id: int) -> bool:
         result = chat_member.status in ["member", "administrator", "creator"]
         # Сохраняем результат в кэш
         subscription_cache[user_id] = (time.time(), result)
-        # logging.info(f"Проверка подписки для пользователя {user_id} выполнена и закэширована. Результат: {result}") # Опционально для отладки
         return result
     except Exception as e:
         logging.error(f"Ошибка при проверке подписки для пользователя {user_id}: {e}")
@@ -336,7 +335,7 @@ async def cleanup_subscription_cache():
                     del subscription_cache[uid]
                     logging.info(f"Очищены данные кэша подписки для пользователя {uid} из-за истечения TTL ({CACHE_TTL} сек)")
                 except Exception as e:
-                    logging.error(f"Не удалось очистить кэш подписки для пользователя {uid}: {e}")
+                    logging.error(f"Не удалось очистить данные кэша подписки для пользователя {uid}: {e}")
         except Exception as e:
             logging.error(f"Неожиданная ошибка в цикле cleanup_subscription_cache: {e}")
 
@@ -1137,15 +1136,12 @@ async def run_webhook_server() -> None:
 async def run_dev_polling() -> None:
     """Dev-режим: получаем обновления Telegram напрямую через polling."""
     webhook_info = await bot.get_webhook_info()
-        if webhook_info.url:
+    if webhook_info.url:
         logging.info(
             "Обнаружен чужой вебхук (%s) — удаляю и включаю polling.",
             webhook_info.url,
         )
         await bot.delete_webhook(drop_pending_updates=False)
-
-        while True:
-            await asyncio.sleep(3600)
 
     logging.info("Режим DEV: запускаем polling...")
     asyncio.create_task(cleanup_user_data())
@@ -1162,4 +1158,4 @@ if __name__ == "__main__":
     else:
         # Dev — Telegram доставляет обновления напрямую через polling
         logging.info("Режим: DEV (polling)")
-        asyncio.run(run_dev_polling()) 
+        asyncio.run(run_dev_polling())
