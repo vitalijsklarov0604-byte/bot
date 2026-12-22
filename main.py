@@ -1076,4 +1076,16 @@ async def cleanup_user_data():
                     # Продолжаем работу с другими пользователями
         except Exception as e:
             logging.error(f"Неожиданная ошибка в цикле cleanup_user_data: {e}")
+# --- Запуск ---
+async def run_bot() -> None:
+    """Единственный режим работы: polling (без вебхука)."""
+    await bot.delete_webhook(drop_pending_updates=False)
+    logging.info("Режим: polling. Вебхук удалён (если был).")
+    asyncio.create_task(cleanup_user_data())
+    asyncio.create_task(cleanup_subscription_cache())
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    logging.info("Запуск бота...")
+    asyncio.run(run_bot())
 
