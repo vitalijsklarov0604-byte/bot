@@ -713,6 +713,9 @@ def norm_to_seconds(value: Any) -> float:
     return float(text)
 
 
+# ---------------------------------------------------------------------------
+# ОПРЕДЕЛЕНИЕ РАЗРЯДА И СЛЕДУЮЩЕЙ ЦЕЛИ
+# ---------------------------------------------------------------------------
 
 def get_rank_result(
     user_time: float,
@@ -732,7 +735,7 @@ def get_rank_result(
     next_rank = None
     time_to_next = None
 
-    # Определяем достигнутый разряд.
+    # Определяем самый высокий выполненный разряд.
     for index, rank in enumerate(rank_order):
 
         if rank not in rank_times:
@@ -742,8 +745,13 @@ def get_rank_result(
 
             best_rank = rank
 
-            # Ищем ближайший следующий разряд,
-            # а не самый высокий из всех доступных.
+            # Берём только ближайший следующий разряд.
+            # Например:
+            # III -> II
+            # II -> I
+            # I -> КМС
+            # КМС -> МС
+            # МС -> МСМК
             for candidate in reversed(rank_order[:index]):
 
                 if candidate in rank_times:
@@ -758,7 +766,7 @@ def get_rank_result(
 
             break
 
-    # Если разряд пока не выполнен,
+    # Если пользователь пока не выполнил ни одного разряда,
     # ближайшая цель — III разряд.
     if best_rank is None:
 
@@ -775,7 +783,6 @@ def get_rank_result(
                 break
 
     return best_rank, next_rank, time_to_next
-
 
 
 def choose_funny_phrase(
@@ -921,11 +928,10 @@ class SubscriptionCheckMiddleware(BaseMiddleware):
 
             # Администратор может открыть статистику,
             # даже если не подписан на канал.
-            if (
-                user_id in ADMIN_IDS
-                and event.text
-                and event.text.split()[0].startswith("/stats")
-            ):
+            command_text = (event.text or "").split(maxsplit=1)[0]
+            command_text = command_text.split("@", 1)[0].lower()
+
+            if user_id in ADMIN_IDS and command_text == "/stats":
                 return await handler(event, data)
 
         elif isinstance(event, types.CallbackQuery) and event.from_user:
